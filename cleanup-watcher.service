@@ -1,0 +1,8 @@
+[Unit]
+Description=shell-bot cleanup watcher (one-shot, triggered by cleanup-watcher.timer)
+
+[Service]
+Type=oneshot
+User=komodo
+WorkingDirectory=/home/komodo/projects/shell-bot
+ExecStart=/home/komodo/projects/shell-bot/cleanup-watcher.sh
