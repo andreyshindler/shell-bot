@@ -264,6 +264,7 @@ _quick_command_buttons = [
     "/bans",  # fail2ban sshd status (reads a host-written snapshot)
     "/ufw",   # ufw firewall status + recent blocks (host-written snapshot)
     "/docker",  # list containers by project + start/stop/restart buttons
+    "/cleanup",  # disk report + safe docker prune (host-written snapshot)
     "/start",
 ]
 if ENV_MINIAPP_URL:
@@ -295,6 +296,7 @@ HELP_TEXT = (
     "/bans — fail2ban sshd status (banned SSH brute-forcers)\n"
     "/ufw — firewall status + recently blocked connections\n"
     "/docker — list containers by project; start/stop/restart buttons\n"
+    "/cleanup — disk report + safe Docker prune (cache, dangling images)\n"
     + (
         "/env — open the .env file manager (Mini App); also available from "
         "the ☰ menu button next to the text box\n"
@@ -589,6 +591,122 @@ async def docker_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await query.answer("Unknown action")
 
 
+# Disk cleanup. Same host↔container split: the container can't prune docker or
+# touch the host, so a host-side cleanup-watcher refreshes .cleanup-status.txt
+# (the disk report /cleanup shows) and runs the safe actions /cleanup queues to
+# CLEANUP_REQUEST. Only a fixed allowlist of space-reclaiming actions is ever
+# run — never volume pruning, never image -a — so no real data can be lost.
+CLEANUP_SNAPSHOT = Path.home() / ".cleanup-status.txt"
+CLEANUP_REQUEST = Path.home() / ".cleanup-request"
+# id -> (short label, human description of what the host will run)
+CLEANUP_ACTIONS = {
+    "docker-safe": ("Docker: all safe", "build cache + dangling images + stopped containers"),
+    "builder": ("Docker build cache", "docker builder prune -f"),
+    "images": ("Docker dangling images", "docker image prune -f"),
+    "containers": ("Stopped containers", "docker container prune -f"),
+}
+
+
+def _cleanup_home_view():
+    keyboard = [
+        [InlineKeyboardButton("🧹 Docker: all safe", callback_data="cl:ask:docker-safe")],
+        [
+            InlineKeyboardButton("🗑 Build cache", callback_data="cl:ask:builder"),
+            InlineKeyboardButton("🖼 Dangling images", callback_data="cl:ask:images"),
+        ],
+        [InlineKeyboardButton("📦 Stopped containers", callback_data="cl:ask:containers")],
+        [InlineKeyboardButton("🔄 Refresh", callback_data="cl:home")],
+    ]
+    if CLEANUP_SNAPSHOT.is_file():
+        try:
+            content = CLEANUP_SNAPSHOT.read_text(encoding="utf-8").strip() or "(empty)"
+            age = int(time.time() - CLEANUP_SNAPSHOT.stat().st_mtime)
+            text = f"🧼 Cleanup — snapshot {age}s old\n\n{content}"
+        except OSError as exc:
+            text = f"🧼 Cleanup\n\n(failed to read snapshot: {exc})"
+    else:
+        text = (
+            "🧼 Cleanup\n\nNo snapshot yet — install the host cleanup-watcher "
+            "(see README → “cleanup button”). The actions below only take effect "
+            "once it's running."
+        )
+    return text, InlineKeyboardMarkup(keyboard)
+
+
+def _cleanup_confirm_view(action_id):
+    if action_id not in CLEANUP_ACTIONS:
+        return None, None
+    label, desc = CLEANUP_ACTIONS[action_id]
+    text = (
+        f"⚠️ Confirm: {label}\n\n"
+        f"Runs on the host: {desc}\n\n"
+        "Safe — frees cache / unused data only. Never touches volumes, so no "
+        "database or app data is removed."
+    )
+    keyboard = [
+        [InlineKeyboardButton("✅ Run it", callback_data=f"cl:do:{action_id}")],
+        [InlineKeyboardButton("⬅ Back", callback_data="cl:home")],
+    ]
+    return text, InlineKeyboardMarkup(keyboard)
+
+
+async def cleanup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_allowed(update):
+        logger.warning("REJECTED /cleanup from %s", _describe_sender(update))
+        await alert_unauthorized(update, context, "/cleanup")
+        return
+    text, keyboard = _cleanup_home_view()
+    await update.message.reply_text(text, reply_markup=keyboard)
+
+
+async def cleanup_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not is_allowed(update):
+        logger.warning("REJECTED cleanup action from %s", _describe_sender(update))
+        await alert_unauthorized(update, context, "cleanup button")
+        if query is not None:
+            await query.answer("Not authorized", show_alert=True)
+        return
+
+    data = query.data or ""
+    rest = data.split(":", 1)[1] if ":" in data else ""
+
+    if rest == "home":
+        await query.answer()
+        await _docker_edit(query, *_cleanup_home_view())
+        return
+    if rest.startswith("ask:"):
+        action_id = data.split(":", 2)[2]
+        text, keyboard = _cleanup_confirm_view(action_id)
+        await query.answer()
+        if text is None:
+            await _docker_edit(query, *_cleanup_home_view())
+        else:
+            await _docker_edit(query, text, keyboard)
+        return
+    if rest.startswith("do:"):
+        action_id = data.split(":", 2)[2]
+        if action_id not in CLEANUP_ACTIONS:
+            await query.answer("Unknown action")
+            return
+        try:
+            with CLEANUP_REQUEST.open("a", encoding="utf-8") as fh:
+                fh.write(f"{action_id}\n")
+        except OSError as exc:
+            await query.answer(f"Failed to queue: {exc}", show_alert=True)
+            return
+        logger.info(
+            "cleanup %s requested by %s", action_id, _describe_sender(update)
+        )
+        await query.answer(f"⏳ {CLEANUP_ACTIONS[action_id][0]} queued")
+        text, keyboard = _cleanup_home_view()
+        note = f"⏳ {CLEANUP_ACTIONS[action_id][0]} queued — result will follow shortly.\n\n"
+        await _docker_edit(query, note + text, keyboard)
+        return
+
+    await query.answer("Unknown action")
+
+
 async def cd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     global WORKING_DIR
     if not is_allowed(update):
@@ -703,6 +821,8 @@ def main() -> None:
     application.add_handler(CommandHandler("ufw", ufw))
     application.add_handler(CommandHandler("docker", docker_ps))
     application.add_handler(CallbackQueryHandler(docker_action, pattern=r"^dk:"))
+    application.add_handler(CommandHandler("cleanup", cleanup_cmd))
+    application.add_handler(CallbackQueryHandler(cleanup_action, pattern=r"^cl:"))
     application.add_handler(CommandHandler("cd", cd))
     application.add_handler(CommandHandler("env", env_command))
     application.add_handler(

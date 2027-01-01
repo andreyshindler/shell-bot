@@ -293,3 +293,37 @@ Logs land in `docker-watcher.log` next to the script. Adjust the hardcoded
 `/home/komodo/projects` paths in `docker-watcher.sh` (and the `WorkingDirectory`
 in `docker-watcher.service`) if your layout differs. Until the timer runs,
 `/docker` just says "no snapshot yet."
+
+#### cleanup button (`/cleanup`)
+
+`/cleanup` shows a disk report (`df -h /` + `docker system df`, so you can see
+how much is reclaimable) and offers **safe** one-tap cleanups, each behind a
+confirm:
+
+- **Docker build cache** (`docker builder prune -f`) — usually the biggest win,
+  since the rebuild-watcher builds often.
+- **Docker dangling images** (`docker image prune -f`).
+- **Stopped containers** (`docker container prune -f`).
+- **All of the above** in one go.
+
+It deliberately does **not** offer `docker volume prune`, `docker system prune
+--volumes`, or `docker image prune -a` — those can delete real data (databases,
+volumes) or images you'd have to rebuild. Same host↔container split as `/docker`:
+the container can't run docker, so `cleanup-watcher.sh` (runs as `komodo`)
+refreshes the report and executes the queued actions — but only from a **fixed
+allowlist** keyed by a short action id, so a compromised bot can't run anything
+beyond those prunes. It reports the freed space back over Telegram.
+
+Install it once (mirrors `docker-watcher`):
+
+```bash
+sudo chmod +x /home/komodo/projects/shell-bot/cleanup-watcher.sh
+sudo cp /home/komodo/projects/shell-bot/cleanup-watcher.service \
+        /home/komodo/projects/shell-bot/cleanup-watcher.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cleanup-watcher.timer
+```
+
+Logs land in `cleanup-watcher.log` next to the script. apt/journal cleanup is
+intentionally left out (it would need a root watcher); add it later if disk
+pressure calls for it.

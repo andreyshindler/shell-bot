@@ -1,0 +1,10 @@
+[Unit]
+Description=Poll for shell-bot disk report + cleanup requests
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

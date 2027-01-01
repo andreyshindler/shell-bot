@@ -10,6 +10,10 @@ docker-watcher.log
 .docker-request
 .docker-request.processing
 .docker-status.txt
+cleanup-watcher.log
+.cleanup-request
+.cleanup-request.processing
+.cleanup-status.txt
 .venv/
 __pycache__/
 *.pyc
